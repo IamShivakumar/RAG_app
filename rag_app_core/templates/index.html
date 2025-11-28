@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>RAG Chat App</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    {% load static %}
+    {% csrf_token %}
+    <script>
+        // Get CSRF token from cookie
+        function getCookie(name) {
+            let cookieValue = null;
+            if (document.cookie && document.cookie !== '') {
+                const cookies = document.cookie.split(';');
+                for (let i = 0; i < cookies.length; i++) {
+                    const cookie = cookies[i].trim();
+                    if (cookie.substring(0, name.length + 1) === (name + '=')) {
+                        cookieValue = decodeURIComponent(cookie.substring(name.length + 1));
+                        break;
+                    }
+                }
+            }
+            return cookieValue;
+        }
+        // Try to get CSRF token from cookie
+        let csrftoken = getCookie('csrftoken');
+        // If not in cookie, try to get from hidden input (set by csrf_token tag)
+        if (!csrftoken || csrftoken === '') {
+            const csrfInput = document.querySelector('input[name=csrfmiddlewaretoken]');
+            if (csrfInput && csrfInput.value) {
+                csrftoken = csrfInput.value;
+            }
+        }
+        // Trim whitespace
+        if (csrftoken) {
+            csrftoken = csrftoken.trim();
+        }
+        console.log('CSRF token loaded:', csrftoken && csrftoken !== '' ? 'Found (' + csrftoken.length + ' chars)' : 'Not found');
+        if (csrftoken) {
+            console.log('CSRF token preview:', csrftoken.substring(0, 20) + '...');
+        }
+    </script>
+    <script src="{% static 'js/main.js' %}"></script>
+</head>
+<body class="bg-gray-900 text-gray-100 h-screen overflow-hidden">
+    <div class="flex h-screen">
+        <!-- Left Sidebar -->
+        <aside class="w-64 bg-gray-800 flex flex-col border-r border-gray-700">
+            <!-- New Chat Button -->
+            <div class="p-4 border-b border-gray-700">
+                <button id="newChatBtn" onclick="startNewChat()" class="w-full bg-gray-700 hover:bg-gray-600 text-white px-4 py-2 rounded-lg flex items-center gap-2 transition-colors">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"></path>
+                    </svg>
+                    New Chat
+                </button>
+            </div>
+
+            <!-- Chat Sessions List -->
+            <div class="flex-1 overflow-y-auto p-2">
+                <div class="text-xs text-gray-400 uppercase tracking-wider px-2 py-2 mb-2">Chat Sessions</div>
+                <div id="sessionsList" class="space-y-1">
+                    <!-- Sessions will be dynamically loaded here -->
+                    <div id="sessionsEmpty" class="text-gray-500 text-sm px-2 py-4 text-center">No sessions yet</div>
+                    <div id="sessionsLoading" class="hidden text-gray-400 text-sm px-2 py-4 text-center">
+                        <div class="flex items-center justify-center gap-2">
+                            <div class="w-4 h-4 border-2 border-gray-400 border-t-transparent rounded-full animate-spin"></div>
+                            <span>Loading sessions...</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Documents Section -->
+            <div class="border-t border-gray-700 p-4">
+                <div class="text-xs text-gray-400 uppercase tracking-wider mb-2">Documents</div>
+                <div id="documentsList" class="space-y-2 mb-4 max-h-48 overflow-y-auto">
+                    <!-- Documents will be dynamically loaded here -->
+                    <div id="documentsEmpty" class="text-gray-500 text-sm text-center py-4">No documents yet</div>
+                    <div id="documentsLoading" class="hidden text-gray-400 text-sm text-center py-4">
+                        <div class="flex items-center justify-center gap-2">
+                            <div class="w-4 h-4 border-2 border-gray-400 border-t-transparent rounded-full animate-spin"></div>
+                            <span>Loading documents...</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- User Section -->
+            <div class="border-t border-gray-700 p-4">
+                <div class="flex items-center justify-between mb-3">
+                    <div class="flex items-center gap-2">
+                        <div class="w-8 h-8 rounded-full bg-purple-600 flex items-center justify-center">
+                            <span class="text-white text-sm font-semibold">{{ user.username|first|upper }}</span>
+                        </div>
+                        <div class="flex-1 min-w-0">
+                            <div class="text-sm text-white truncate">{{ user.username }}</div>
+                            <div class="text-xs text-gray-400 truncate">{{ user.email|default:"No email" }}</div>
+                        </div>
+                    </div>
+                </div>
+                <a href="{% url 'logout' %}" class="w-full bg-gray-700 hover:bg-gray-600 text-white px-4 py-2 rounded-lg flex items-center gap-2 transition-colors text-sm mb-3">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1"></path>
+                    </svg>
+                    Logout
+                </a>
+            </div>
+        </aside>
+
+        <!-- Main Chat Area -->
+        <main class="flex-1 flex flex-col bg-gray-900">
+            <!-- Error Message Display -->
+            <div id="errorMessage" class="hidden fixed top-4 right-4 bg-red-600 text-white px-4 py-3 rounded-lg shadow-lg z-50 max-w-md">
+                <div class="flex items-center justify-between gap-4">
+                    <span id="errorText"></span>
+                    <button onclick="document.getElementById('errorMessage').classList.add('hidden')" class="text-white hover:text-gray-200">
+                        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
+                        </svg>
+                    </button>
+                </div>
+            </div>
+
+            <!-- Messages Container -->
+            <div id="messagesContainer" class="flex-1 overflow-y-auto p-6 space-y-6">
+                <!-- Messages will be dynamically added here -->
+                <div id="emptyState" class="flex items-center justify-center h-full text-gray-500">
+                    <div class="text-center">
+                        <p class="text-lg mb-2">No messages yet</p>
+                        <p class="text-sm">Start a new chat or select an existing session</p>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Typing Indicator (Hidden by default) -->
+            <div id="typingIndicator" class="hidden px-6 pb-4">
+                <div class="flex items-start gap-4 max-w-3xl mx-auto">
+                    <div class="w-8 h-8 rounded-full bg-purple-600 flex items-center justify-center flex-shrink-0">
+                        <svg class="w-5 h-5 text-white" fill="currentColor" viewBox="0 0 20 20">
+                            <path d="M2 5a2 2 0 012-2h7a2 2 0 012 2v4a2 2 0 01-2 2H9l-3 3v-3H4a2 2 0 01-2-2V5z"></path>
+                            <path d="M15 7v2a4 4 0 01-4 4H9.828l-1.766 1.767c.28.149.599.233.938.233h2l3 3v-3h2a2 2 0 002-2V9a2 2 0 00-2-2h-1z"></path>
+                        </svg>
+                    </div>
+                    <div class="flex-1 bg-gray-800 rounded-lg p-4">
+                        <div class="flex gap-1">
+                            <div class="w-2 h-2 bg-gray-400 rounded-full animate-bounce" style="animation-delay: 0ms"></div>
+                            <div class="w-2 h-2 bg-gray-400 rounded-full animate-bounce" style="animation-delay: 150ms"></div>
+                            <div class="w-2 h-2 bg-gray-400 rounded-full animate-bounce" style="animation-delay: 300ms"></div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Input Area (Fixed at bottom) -->
+            <div class="border-t border-gray-700 p-4 bg-gray-900">
+                <div class="max-w-3xl mx-auto">
+                    <!-- Document Attachments Area (above input) -->
+                    <div id="documentAttachments" class="mb-2 flex flex-wrap gap-2">
+                        <!-- Uploaded documents will appear here as chips -->
+                    </div>
+                    
+                    <!-- Upload Animation (hidden by default) -->
+                    <div id="uploadAnimation" class="hidden mb-2 p-3 bg-gray-800 rounded-lg border border-purple-500 animate-pulse">
+                        <div class="flex items-center gap-3">
+                            <div class="w-8 h-8 rounded bg-purple-600 flex items-center justify-center">
+                                <div class="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
+                            </div>
+                            <div class="flex-1">
+                                <p class="text-sm text-white font-medium">Uploading document...</p>
+                                <p id="uploadFileName" class="text-xs text-gray-400"></p>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <form id="messageForm" onsubmit="handleSendMessage(event)" class="flex items-end gap-2">
+                        <div class="flex-1 relative">
+                            <!-- File upload button in input area -->
+                            <button 
+                                type="button"
+                                id="chatUploadBtn"
+                                class="absolute left-2 bottom-2 p-2 text-gray-400 hover:text-gray-300 transition-colors"
+                                title="Upload document"
+                            >
+                                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13"></path>
+                                </svg>
+                            </button>
+                            <textarea 
+                                id="messageInput" 
+                                rows="1" 
+                                placeholder="Type your message..."
+                                class="w-full bg-gray-800 text-gray-100 rounded-lg px-4 py-3 pl-10 pr-12 resize-none focus:outline-none focus:ring-2 focus:ring-purple-500 border border-gray-700 disabled:opacity-50 disabled:cursor-not-allowed"
+                                oninput="autoResize(this)"
+                            ></textarea>
+                            <input type="file" id="chatFileInput" class="hidden" accept=".pdf,.txt,.doc,.docx">
+                        </div>
+                        <button 
+                            type="submit"
+                            id="sendBtn"
+                            class="bg-purple-600 hover:bg-purple-700 text-white px-6 py-3 rounded-lg transition-colors flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                        >
+                            <svg id="sendIcon" class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"></path>
+                            </svg>
+                            <span id="sendBtnText">Send</span>
+                            <div id="sendSpinner" class="hidden w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
+                        </button>
+                    </form>
+                </div>
+            </div>
+        </main>
+    </div>
+
+</body>
+</html>
+
