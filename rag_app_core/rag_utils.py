@@ -1,16 +1,18 @@
 """
-RAG utilities for document indexing and vector store management.
+RAG utilities for document indexing and vector store management using LlamaIndex.
 """
 import os
 import logging
 from pathlib import Path
 from typing import List, Optional
 from django.conf import settings
-from langchain_community.document_loaders import PyPDFLoader, TextLoader
-from langchain.text_splitter import RecursiveCharacterTextSplitter
-from langchain_openai import OpenAIEmbeddings
-from langchain_community.vectorstores import Chroma
-from langchain.schema import Document
+
+from llama_index.core import VectorStoreIndex, StorageContext, Document
+from llama_index.core.node_parser import SentenceSplitter
+from llama_index.embeddings.openai import OpenAIEmbedding
+from llama_index.vector_stores.chroma import ChromaVectorStore
+import chromadb
+from pypdf import PdfReader as PyPDFReader
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +35,7 @@ def get_vectorstore_path(user_id, document_id):
 
 def index_document(document):
     """
-    Index a document by loading, splitting, embedding, and storing in ChromaDB.
+    Index a document by loading, splitting, embedding, and storing in ChromaDB using LlamaIndex.
     
     Args:
         document: Document model instance
@@ -50,21 +52,38 @@ def index_document(document):
             logger.error(f"File not found: {file_path}")
             return False
         
+        # Check if OpenAI API key is configured
+        if not settings.OPENAI_API_KEY:
+            logger.error("OpenAI API key is not configured")
+            return False
+        
         # Detect file type and load content
         file_extension = os.path.splitext(file_path)[1].lower()
         
+        # Load documents
+        documents = []
         if file_extension == '.pdf':
-            loader = PyPDFLoader(file_path)
-            documents = loader.load()
+            # Read PDF using PyPDF
+            pdf_reader = PyPDFReader(file_path)
+            text_content = ""
+            for page in pdf_reader.pages:
+                text_content += page.extract_text() + "\n"
+            if text_content.strip():
+                documents = [Document(text=text_content)]
+            else:
+                logger.warning(f"No text extracted from PDF {file_path}")
+                return False
         elif file_extension == '.txt':
-            loader = TextLoader(file_path, encoding='utf-8')
-            documents = loader.load()
+            # For text files, read directly
+            with open(file_path, 'r', encoding='utf-8') as f:
+                content = f.read()
+                documents = [Document(text=content)]
         else:
             logger.warning(f"Unsupported file type: {file_extension}. Trying as text file.")
-            # Try to load as text file
             try:
-                loader = TextLoader(file_path, encoding='utf-8')
-                documents = loader.load()
+                with open(file_path, 'r', encoding='utf-8') as f:
+                    content = f.read()
+                    documents = [Document(text=content)]
             except Exception as e:
                 logger.error(f"Failed to load file as text: {e}")
                 return False
@@ -73,19 +92,20 @@ def index_document(document):
             logger.warning(f"No content extracted from document {document.id}")
             return False
         
-        # Split documents into chunks
-        text_splitter = RecursiveCharacterTextSplitter(
+        # Create text splitter
+        text_splitter = SentenceSplitter(
             chunk_size=800,
             chunk_overlap=100,
-            length_function=len,
         )
-        chunks = text_splitter.split_documents(documents)
         
-        if not chunks:
-            logger.warning(f"No chunks created from document {document.id}")
+        # Split documents into nodes
+        nodes = text_splitter.get_nodes_from_documents(documents)
+        
+        if not nodes:
+            logger.warning(f"No nodes created from document {document.id}")
             return False
         
-        logger.info(f"Created {len(chunks)} chunks from document {document.id}")
+        logger.info(f"Created {len(nodes)} nodes from document {document.id}")
         
         # Get vector store path
         vectorstore_path = get_vectorstore_path(document.user.id, document.id)
@@ -93,25 +113,36 @@ def index_document(document):
         # Create directory if it doesn't exist
         vectorstore_path.mkdir(parents=True, exist_ok=True)
         
-        # Check if OpenAI API key is configured
-        if not settings.OPENAI_API_KEY:
-            logger.error("OpenAI API key is not configured")
+        # Create embeddings
+        embed_model = OpenAIEmbedding(api_key=settings.OPENAI_API_KEY)
+        
+        # Initialize ChromaDB client and collection
+        chroma_client = chromadb.PersistentClient(path=str(vectorstore_path))
+        collection_name = f"document_{document.id}"
+        
+        # Get or create collection
+        try:
+            chroma_collection = chroma_client.get_or_create_collection(
+                name=collection_name
+            )
+        except Exception as e:
+            logger.error(f"Error creating ChromaDB collection: {e}")
             return False
         
-        # Create embeddings
-        embeddings = OpenAIEmbeddings(openai_api_key=settings.OPENAI_API_KEY)
+        # Create ChromaVectorStore
+        vector_store = ChromaVectorStore(chroma_collection=chroma_collection)
         
-        # Create or update Chroma vector store
-        # If vector store already exists, it will be updated
-        vectorstore = Chroma.from_documents(
-            documents=chunks,
-            embedding=embeddings,
-            persist_directory=str(vectorstore_path),
+        # Create storage context
+        storage_context = StorageContext.from_defaults(vector_store=vector_store)
+        
+        # Create index from nodes
+        index = VectorStoreIndex(
+            nodes=nodes,
+            storage_context=storage_context,
+            embed_model=embed_model
         )
         
-        # Persist the vector store
-        vectorstore.persist()
-        
+        # Persist is handled automatically by ChromaDB's persistent client
         logger.info(f"Successfully indexed document {document.id} at {vectorstore_path}")
         return True
         
@@ -134,16 +165,16 @@ class UserRetriever:
         """
         self.user = user
         self.k = k
-        self.vectorstores = []
-        self.embeddings = None
+        self.indexes = []
+        self.embed_model = None
         
         # Initialize embeddings
         if settings.OPENAI_API_KEY:
-            self.embeddings = OpenAIEmbeddings(openai_api_key=settings.OPENAI_API_KEY)
-            self._load_vectorstores()
+            self.embed_model = OpenAIEmbedding(api_key=settings.OPENAI_API_KEY)
+            self._load_indexes()
     
-    def _load_vectorstores(self):
-        """Load all vector stores for this user's documents."""
+    def _load_indexes(self):
+        """Load all vector store indexes for this user's documents."""
         from .models import Document
         
         documents = Document.objects.filter(user=self.user)
@@ -154,14 +185,33 @@ class UserRetriever:
             # Check if vector store exists
             if vectorstore_path.exists() and any(vectorstore_path.iterdir()):
                 try:
-                    vectorstore = Chroma(
-                        persist_directory=str(vectorstore_path),
-                        embedding_function=self.embeddings
+                    # Initialize ChromaDB client
+                    chroma_client = chromadb.PersistentClient(path=str(vectorstore_path))
+                    collection_name = f"document_{doc.id}"
+                    
+                    # Get collection
+                    try:
+                        chroma_collection = chroma_client.get_collection(name=collection_name)
+                    except Exception:
+                        logger.warning(f"Collection {collection_name} not found for document {doc.id}")
+                        continue
+                    
+                    # Create ChromaVectorStore
+                    vector_store = ChromaVectorStore(chroma_collection=chroma_collection)
+                    
+                    # Create storage context
+                    storage_context = StorageContext.from_defaults(vector_store=vector_store)
+                    
+                    # Load index
+                    index = VectorStoreIndex.from_vector_store(
+                        vector_store=vector_store,
+                        embed_model=self.embed_model
                     )
-                    self.vectorstores.append(vectorstore)
-                    logger.debug(f"Loaded vector store for document {doc.id}")
+                    
+                    self.indexes.append(index)
+                    logger.debug(f"Loaded vector store index for document {doc.id}")
                 except Exception as e:
-                    logger.warning(f"Failed to load vector store for document {doc.id}: {e}")
+                    logger.warning(f"Failed to load vector store index for document {doc.id}: {e}")
     
     def retrieve(self, query: str) -> List[Document]:
         """
@@ -173,26 +223,40 @@ class UserRetriever:
         Returns:
             List of Document objects (chunks) sorted by relevance
         """
-        if not self.vectorstores:
+        if not self.indexes:
             return []
         
         all_results = []
         
-        # Retrieve from each vector store
-        for vectorstore in self.vectorstores:
+        # Retrieve from each index
+        for index in self.indexes:
             try:
-                # Get more results from each store, then we'll merge and rank
-                results = vectorstore.similarity_search_with_score(query, k=self.k)
-                all_results.extend(results)
+                # Create retriever from index
+                retriever = index.as_retriever(similarity_top_k=self.k)
+                
+                # Retrieve nodes
+                nodes = retriever.retrieve(query)
+                
+                # Convert nodes to Document objects with scores
+                for node in nodes:
+                    # Create a Document-like object with text and metadata
+                    doc = Document(
+                        text=node.text,
+                        metadata=node.metadata
+                    )
+                    # Store score if available
+                    score = getattr(node, 'score', None)
+                    all_results.append((doc, score if score is not None else 1.0))
             except Exception as e:
-                logger.warning(f"Error retrieving from vector store: {e}")
+                logger.warning(f"Error retrieving from index: {e}")
                 continue
         
         if not all_results:
             return []
         
-        # Sort by score (lower score = more similar)
-        all_results.sort(key=lambda x: x[1])
+        # Sort by score (lower score = more similar, but LlamaIndex uses higher score = more similar)
+        # So we'll sort in reverse order
+        all_results.sort(key=lambda x: x[1] if x[1] is not None else 0.0, reverse=True)
         
         # Take top k and return just the documents
         top_results = all_results[:self.k]
@@ -212,10 +276,9 @@ def get_user_retriever(user, k=4):
     """
     try:
         retriever = UserRetriever(user, k=k)
-        if retriever.vectorstores:
+        if retriever.indexes:
             return retriever
         return None
     except Exception as e:
         logger.error(f"Error creating user retriever: {e}", exc_info=True)
         return None
-

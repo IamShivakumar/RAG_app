@@ -14,8 +14,8 @@ import logging
 from .models import Document, ChatSession, Message
 from .serializers import DocumentSerializer, ChatSessionSerializer, MessageSerializer
 from django.contrib.auth.forms import AuthenticationForm
-from langchain_openai import ChatOpenAI
-from langchain.schema import HumanMessage, AIMessage, SystemMessage
+from llama_index.llms.openai import OpenAI
+from llama_index.core.types import ChatMessage, MessageRole
 from .rag_utils import index_document, get_user_retriever
 
 logger = logging.getLogger(__name__)
@@ -196,13 +196,13 @@ class ChatAPIView(APIView):
                     logger.warning(f"Error retrieving chunks: {e}")
                     retrieved_chunks = []
             
-            # Build conversation history for LangChain
+            # Build conversation history for LlamaIndex
             conversation_history = []
             
             # Build system message with context if available
             if retrieved_chunks:
                 # Concatenate retrieved chunks into context
-                context_text = "\n\n".join([chunk.page_content for chunk in retrieved_chunks])
+                context_text = "\n\n".join([chunk.text for chunk in retrieved_chunks])
                 
                 system_prompt = """You are an assistant that answers questions using ONLY the given context from the user's documents. 
 If the context does not contain enough information to answer the question, say "I don't have enough information in the provided documents to answer this question."
@@ -210,31 +210,37 @@ If the context does not contain enough information to answer the question, say "
 Context from documents:
 {context}""".format(context=context_text)
                 
-                conversation_history.append(SystemMessage(content=system_prompt))
+                conversation_history.append(ChatMessage(role=MessageRole.SYSTEM, content=system_prompt))
             else:
                 # Fall back to generic assistant if no documents
-                conversation_history.append(SystemMessage(content="You are a helpful AI assistant."))
+                conversation_history.append(ChatMessage(role=MessageRole.SYSTEM, content="You are a helpful AI assistant."))
             
             # Add previous messages
             for msg in previous_messages:
                 if msg.role == 'user':
-                    conversation_history.append(HumanMessage(content=msg.content))
+                    conversation_history.append(ChatMessage(role=MessageRole.USER, content=msg.content))
                 elif msg.role == 'assistant':
-                    conversation_history.append(AIMessage(content=msg.content))
+                    conversation_history.append(ChatMessage(role=MessageRole.ASSISTANT, content=msg.content))
             
             # Add the current user message
-            conversation_history.append(HumanMessage(content=user_message))
+            conversation_history.append(ChatMessage(role=MessageRole.USER, content=user_message))
 
             # Initialize OpenAI LLM
-            llm = ChatOpenAI(
+            llm = OpenAI(
                 model="gpt-3.5-turbo",
                 temperature=0.7,
-                openai_api_key=settings.OPENAI_API_KEY
+                api_key=settings.OPENAI_API_KEY
             )
 
             # Get AI response
-            response = llm.invoke(conversation_history)
-            assistant_content = response.content
+            response = llm.chat(conversation_history)
+            # Handle different response formats
+            if hasattr(response, 'message') and hasattr(response.message, 'content'):
+                assistant_content = response.message.content
+            elif hasattr(response, 'content'):
+                assistant_content = response.content
+            else:
+                assistant_content = str(response)
 
             # Create assistant message
             assistant_msg = Message.objects.create(
